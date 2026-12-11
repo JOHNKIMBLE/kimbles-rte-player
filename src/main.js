@@ -1262,7 +1262,9 @@ function restoreDownloadQueueTask(payload, _item, options = {}) {
         audioQuality: job.audioQuality,
         normalizeLoudness: Boolean(job.normalizeLoudness),
         dedupeMode: job.dedupeMode,
-        fetchThumbnail: Boolean(job.fetchThumbnail)
+        fetchThumbnail: Boolean(job.fetchThumbnail),
+        releaseDate: job.releaseDate || "",
+        episodeUrl: job.episodeUrl || ""
       });
       appendDownloadHistoryFromPayload(payload, result);
       const cue = await maybeGenerateCue({
@@ -1354,6 +1356,7 @@ async function downloadFromManifest({
       normalizeLoudness: settings.normalizeLoudness,
       dedupeMode: settings.dedupeMode,
       fetchThumbnail: Boolean(settings.id3Tagging),
+      releaseDate: target.tokens?.release_date || "",
       sourceType,
       episodeUrl: episodeUrl || sourceUrl || manifestUrl
     },
@@ -1384,7 +1387,9 @@ async function downloadFromManifest({
         audioQuality: settings.outputQuality,
         normalizeLoudness: settings.normalizeLoudness,
         dedupeMode: settings.dedupeMode,
-        fetchThumbnail: Boolean(settings.id3Tagging)
+        fetchThumbnail: Boolean(settings.id3Tagging),
+        releaseDate: target.tokens?.release_date || "",
+        episodeUrl: episodeUrl || sourceUrl || manifestUrl || ""
       }),
       {
         label: target.fileStem,

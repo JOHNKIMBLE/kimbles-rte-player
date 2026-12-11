@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
+const { extractReleaseDate } = require("./path-format");
 
 const projectRoot = path.resolve(__dirname, "..", "..");
 const isPackagedApp = path.basename(projectRoot).toLowerCase() === "app.asar";
@@ -83,6 +84,121 @@ function pickExistingExact(outputDir, preferredBaseName, ext) {
     return candidate;
   }
   return null;
+}
+
+function parseFfmetadata(text) {
+  const tags = {};
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    if (rawLine.startsWith("[")) {
+      break; // chapter/stream sections follow the global tags
+    }
+    if (!rawLine || rawLine.startsWith(";") || rawLine.startsWith("#")) {
+      continue;
+    }
+    const eq = rawLine.indexOf("=");
+    if (eq <= 0) {
+      continue;
+    }
+    const key = rawLine.slice(0, eq).trim().toLowerCase();
+    const value = rawLine.slice(eq + 1).replace(/\\(.)/g, "$1").trim();
+    if (key && !(key in tags)) {
+      tags[key] = value;
+    }
+  }
+  return tags;
+}
+
+/**
+ * Read the global tags embedded in an existing audio file (via ffmpeg's
+ * ffmetadata muxer). Resolves null when ffmpeg is unavailable or fails.
+ */
+function readEmbeddedEpisodeTags(filePath) {
+  const ffmpegDir = resolveBundledFfmpegDir();
+  if (!ffmpegDir) {
+    return Promise.resolve(null);
+  }
+  const ffmpegPath = path.join(ffmpegDir, process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
+  return new Promise((resolve) => {
+    let stdout = "";
+    let settled = false;
+    const done = (value) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    let child;
+    try {
+      child = spawn(ffmpegPath, ["-v", "error", "-i", filePath, "-f", "ffmetadata", "-"], { cwd: ffmpegDir });
+    } catch {
+      done(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      done(null);
+    }, 15000);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      done(null);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      done(code === 0 ? parseFfmetadata(stdout) : null);
+    });
+  });
+}
+
+function normalizeEpisodeUrl(value) {
+  const text = String(value || "").trim();
+  if (!/^https?:\/\//i.test(text)) {
+    return "";
+  }
+  return text
+    .replace(/^https?:\/\//i, "")
+    .replace(/^www\./i, "")
+    .replace(/[?#].*$/, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * Decide whether an existing file with the same name holds the episode we are
+ * about to download. Shows often reuse a title week to week ("X sits in"), so a
+ * filename match alone is not proof. Returns "same", "different" or "unknown".
+ */
+function classifyExistingEpisode({ tags, fileMtimeMs, releaseDate, sourceUrl, episodeUrl }) {
+  const wantDate = extractReleaseDate(releaseDate);
+  const ourUrls = [episodeUrl, sourceUrl].map(normalizeEpisodeUrl).filter(Boolean);
+  if (tags) {
+    const tagUrls = [tags.episode_url, tags.source_url, tags.purl, tags.comment]
+      .map(normalizeEpisodeUrl)
+      .filter(Boolean);
+    if (ourUrls.length && tagUrls.some((url) => ourUrls.includes(url))) {
+      return "same";
+    }
+    const tagDate = extractReleaseDate(tags.date || "");
+    if (wantDate && tagDate) {
+      return tagDate === wantDate ? "same" : "different";
+    }
+    if (ourUrls.length && tagUrls.length) {
+      return "different";
+    }
+  }
+  // A file written well before this episode aired cannot be this episode.
+  if (wantDate && Number.isFinite(fileMtimeMs)) {
+    const airStartMs = Date.parse(`${wantDate}T00:00:00Z`);
+    const slackMs = 36 * 60 * 60 * 1000;
+    if (Number.isFinite(airStartMs) && fileMtimeMs < airStartMs - slackMs) {
+      return "different";
+    }
+  }
+  return "unknown";
 }
 
 function makeUniquePath(baseDir, baseName, ext) {
@@ -535,7 +651,9 @@ function runYtDlpDownload({
   audioQuality = "",
   dedupeMode = "source-id",
   normalizeLoudness = true,
-  fetchThumbnail = false
+  fetchThumbnail = false,
+  releaseDate = "",
+  episodeUrl = ""
 }) {
   const inputUrl = String(sourceUrl || manifestUrl || "").trim();
   if (!inputUrl) {
@@ -548,15 +666,51 @@ function runYtDlpDownload({
   const skipByTitle = dedupeMode === "title-date";
   const skipBySource = dedupeMode === "source-id";
   const existingTarget = path.join(outputDir, `${safeTitle}${outputExt}`);
-  if (!forceDownload && (skipByTitle || skipBySource) && fs.existsSync(existingTarget)) {
+  const skipExisting = (target, reason) => {
     ensureWorldWritablePath(outputDir, true);
-    ensureWorldWritablePath(existingTarget, false);
-    return Promise.resolve({
-      fileName: path.basename(existingTarget),
+    ensureWorldWritablePath(target, false);
+    return {
+      fileName: path.basename(target),
       existing: true,
-      log: `Skipped download; file already exists: ${existingTarget}`
-    });
+      log: `Skipped download; ${reason}: ${target}`
+    };
+  };
+  if (forceDownload || !(skipByTitle || skipBySource) || !fs.existsSync(existingTarget)) {
+    return startYtDlpDownload(safeTitle);
   }
+
+  // A file with this name exists. Only skip when it is this episode: recurring
+  // shows reuse titles, and a path format without a date makes them collide.
+  const wantDate = extractReleaseDate(releaseDate);
+  const datedTitle = wantDate && !safeTitle.includes(wantDate)
+    ? sanitizeFilename(`${safeTitle} ${wantDate}`)
+    : "";
+  return readEmbeddedEpisodeTags(existingTarget).then((tags) => {
+    let fileMtimeMs = NaN;
+    try {
+      fileMtimeMs = fs.statSync(existingTarget).mtimeMs;
+    } catch {}
+    const verdict = classifyExistingEpisode({
+      tags,
+      fileMtimeMs,
+      releaseDate: wantDate,
+      sourceUrl: sourceUrl || manifestUrl,
+      episodeUrl
+    });
+    if (verdict !== "different") {
+      return skipExisting(existingTarget, "file already exists");
+    }
+    if (!datedTitle) {
+      return startYtDlpDownload(safeTitle);
+    }
+    const datedTarget = path.join(outputDir, `${datedTitle}${outputExt}`);
+    if (fs.existsSync(datedTarget)) {
+      return skipExisting(datedTarget, "file already exists");
+    }
+    return startYtDlpDownload(datedTitle);
+  });
+
+  function startYtDlpDownload(fileTitle) {
   const tempDir = path.join(outputDir, `.ytmp-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
   fs.mkdirSync(tempDir, { recursive: true });
   ensureWorldWritablePath(outputDir, true);
@@ -691,7 +845,7 @@ function runYtDlpDownload({
       if (!downloadedFile) {
         const archiveSkip = /has already been recorded in the archive/i.test(log);
         if (!forceDownload && skipBySource && archiveSkip) {
-          const existingFile = pickExistingExact(outputDir, safeTitle, outputExt);
+          const existingFile = pickExistingExact(outputDir, fileTitle, outputExt) || pickExistingExact(outputDir, safeTitle, outputExt);
           if (!existingFile) {
             fs.rmSync(tempDir, { recursive: true, force: true });
             reject(new Error("Archive says already downloaded, but matching file was not found in this target folder. Click Download again to force."));
@@ -701,7 +855,7 @@ function runYtDlpDownload({
           ensureWorldWritablePath(outputDir, true);
           ensureWorldWritablePath(existingFile, false);
           resolve({
-            fileName: existingFile ? path.basename(existingFile) : `${safeTitle}${outputExt}`,
+            fileName: existingFile ? path.basename(existingFile) : `${fileTitle}${outputExt}`,
             existing: true,
             log: log.trim() || `Skipped download; URL already in archive: ${inputUrl}`
           });
@@ -723,7 +877,7 @@ function runYtDlpDownload({
       });
       const validation = await verifyAudioFile(processedPath);
 
-      const finalPath = makeUniquePath(outputDir, safeTitle, outputExt);
+      const finalPath = makeUniquePath(outputDir, fileTitle, outputExt);
       let stagedArtworkPath = "";
       const thumbnailFile = fetchThumbnail ? pickThumbnailFile(tempDir) : null;
       if (thumbnailFile && fs.existsSync(thumbnailFile)) {
@@ -755,6 +909,7 @@ function runYtDlpDownload({
       });
     });
   });
+  }
 }
 
 /**
@@ -886,6 +1041,8 @@ function spawnYtDlpPipe(url, extraArgs = []) {
 }
 
 module.exports = {
+  classifyExistingEpisode,
+  parseFfmetadata,
   getVendorRootCandidates,
   resolveBundledFfmpegDir,
   resolveYtDlpCommand,
