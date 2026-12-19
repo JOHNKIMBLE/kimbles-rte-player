@@ -51,14 +51,16 @@ function buildRscRefMap(html) {
   const refs = {};
   const payloads = extractRscPayloads(html);
   const combined = payloads.join("");
-  // Match patterns like "25:T58f," or "2a:T58f," (RSC uses base-36 ref IDs)
-  const refPattern = /([0-9a-zA-Z]+):T[0-9a-fA-F]+,/g;
+  // Match rows like "25:T58f," or "2a:T58f," (RSC uses hex ref IDs). Rows are
+  // separated by a newline, which arrives here as a literal "\n" escape, so
+  // anchor on it or the escape's "n" is read as part of the id ("$n49").
+  const refPattern = /(?:^|\\n|\n)([0-9a-fA-F]+):T[0-9a-fA-F]+,/g;
   let rm;
   while ((rm = refPattern.exec(combined)) !== null) {
     const refId = "$" + rm[1];
     const contentStart = rm.index + rm[0].length;
-    // The text content runs until the next "N:" row marker or end
-    const nextRowMatch = combined.slice(contentStart).match(/\n?\d+:[A-Z["{}]/);
+    // The text content runs until the next row marker or end
+    const nextRowMatch = combined.slice(contentStart).match(/(?:\\n|\n)[0-9a-fA-F]+:[A-Z["{}$]/);
     const contentEnd = nextRowMatch ? contentStart + nextRowMatch.index : combined.length;
     refs[refId] = combined.slice(contentStart, contentEnd);
   }
@@ -294,6 +296,12 @@ function parseRscEpisodeDetail(html) {
   return null;
 }
 
+/** True for React Server Component stream fragments (JSON tree, row markers). */
+function looksLikeRscMarkup(line) {
+  const text = String(line || "");
+  return /\["\$",\s*"|"className":|"children":|"\$L?[0-9a-z]+"|(?:^|\\n)[0-9a-z]{1,4}:I\[|dangerouslySetInnerHTML/i.test(text);
+}
+
 /** Parse tracklist from Cosmic JS HTML tracklist field: "<p>Artist – Track</p>" */
 function parseTracklistHtml(tracklistHtml) {
   if (!tracklistHtml) return [];
@@ -301,7 +309,7 @@ function parseTracklistHtml(tracklistHtml) {
   // Split on <p> tags, filter empty/br-only lines
   const lines = tracklistHtml.split(/<\/?p[^>]*>/gi)
     .map((l) => cleanText(stripHtml(l)))
-    .filter((l) => l && l.length > 2);
+    .filter((l) => l && l.length > 2 && !looksLikeRscMarkup(l));
   for (const line of lines) {
     // Try "Artist – Track" or "Artist - Track" split
     const dashMatch = line.match(/^(.+?)\s*[\u2013\u2014–—-]\s+(.+)$/);
@@ -314,13 +322,31 @@ function parseTracklistHtml(tracklistHtml) {
   return tracks;
 }
 
+function decodeRscUnicode(text) {
+  return String(text || "").replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * Current WWF pages pass the tracklist to a TracklistToggle component as a
+ * text-row reference ({"tracklist":"$49"}), with the HTML in a "49:T…," row.
+ * Only those text rows may be parsed as a tracklist: the rest of the payload
+ * is the React tree (episode description, genre chips, JSON props), which used
+ * to leak into the tracklist as raw markup.
+ */
 function parseTracklistFromRscPayloads(html) {
+  const refMap = buildRscRefMap(html);
+  const combined = extractRscPayloads(html).join("");
+  const refIds = Array.from(combined.matchAll(/"tracklist":"(\$[0-9a-zA-Z]+)"/g), (m) => m[1]);
+  for (const refId of refIds) {
+    const tracks = parseTracklistHtml(decodeRscUnicode(refMap[refId] || ""));
+    if (tracks.length) return tracks;
+  }
+  // Older pages streamed the tracklist HTML as a payload of its own. Accept a
+  // payload only when it is nothing but that HTML, never a React tree chunk.
   let best = [];
   for (const payload of extractRscPayloads(html)) {
-    // Current WWF pages stream the tracklist as its own escaped RSC payload,
-    // without a $N reference that can be mapped back from episode metadata.
-    const decoded = payload.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-    if (!/<p[\s>]/i.test(decoded)) continue;
+    const decoded = decodeRscUnicode(payload);
+    if (!/<p[\s>]/i.test(decoded) || looksLikeRscMarkup(decoded)) continue;
     const tracks = parseTracklistHtml(decoded);
     if (tracks.length > best.length) best = tracks;
   }
