@@ -152,6 +152,53 @@ describe("source golden fixtures", () => {
     ]);
   });
 
+  // Shaped like current WWF episode pages: the React tree carries the episode
+  // description as HTML (dangerouslySetInnerHTML), and the tracklist is a
+  // separate "49:T…," text row referenced from {"tracklist":"$49"}.
+  const wwfTreeChunk = [
+    '3e:I[11847,[\\"$2\\",\\"$3\\"],\\"SaveShowButton\\"]\\n',
+    '3c:[\\"$\\",\\"div\\",null,{\\"className\\":\\"max-w-none\\",\\"dangerouslySetInnerHTML\\":{\\"__html\\":\\"',
+    "\\u003cp\\u003eSanta Leticia and friends dig for cosmic records.\\u003c/p\\u003e",
+    '\\"}}]\\n'
+  ].join("");
+
+  test("Worldwide FM ignores description markup when an episode has no tracklist", async () => {
+    installFetchRouter([
+      {
+        match: (href) => href === "https://www.worldwidefm.net/episode/golden-no-tracklist",
+        response: () => textResponse(`<script>self.__next_f.push([1,"${wwfTreeChunk}"])</script>`)
+      }
+    ]);
+
+    const playlist = await getWwfEpisodePlaylist("https://www.worldwidefm.net/episode/golden-no-tracklist");
+
+    expect(playlist.tracks).toEqual([]);
+  });
+
+  test("Worldwide FM reads the tracklist text row referenced by the TracklistToggle", async () => {
+    const tracklistChunk = [
+      '48:I[69340,[\\"$2\\"],\\"TracklistToggle\\"]\\n',
+      '45:[\\"$\\",\\"div\\",null,{\\"className\\":\\"my-4\\",\\"children\\":[\\"$\\",\\"$L48\\",null,{\\"tracklist\\":\\"$49\\"}]}]\\n',
+      "49:T60,\\u003cp id=\\\"isPasted\\\"\\u003eJake Ferguson - Ruti\\u0026rsquo;s Revenge\\u003c/p\\u003e\\u003cp\\u003eVictor Feldman - Rio\\u003c/p\\u003e",
+      '\\n4a:I[19160,[\\"$2\\"],\\"ShowCard\\"]\\n'
+    ].join("");
+    installFetchRouter([
+      {
+        match: (href) => href === "https://www.worldwidefm.net/episode/golden-ref-tracklist",
+        response: () => textResponse(
+          `<script>self.__next_f.push([1,"${wwfTreeChunk}"])</script><script>self.__next_f.push([1,"${tracklistChunk}"])</script>`
+        )
+      }
+    ]);
+
+    const playlist = await getWwfEpisodePlaylist("https://www.worldwidefm.net/episode/golden-ref-tracklist");
+
+    expect(playlist.tracks).toEqual([
+      { artist: "Jake Ferguson", title: "Ruti\u2019s Revenge", image: "" },
+      { artist: "Victor Feldman", title: "Rio", image: "" }
+    ]);
+  });
+
   test("NTS episode fixture keeps expected metadata shape", async () => {
     installFetchRouter([
       {
